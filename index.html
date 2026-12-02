@@ -151,6 +151,7 @@ td.num,th.num{text-align:right;white-space:nowrap}
       <button class="btn btn-outline btn-sm" id="user-btn" onclick="signOut()" title="Sign out">Sign out</button>
     </div>
   </div>
+  <div id="src-banner" style="display:none;background:#fef3c7;color:#92400e;font-size:12.5px;padding:8px 28px"></div>
   <div id="content"></div>
 </div>
 
@@ -173,7 +174,8 @@ const CONFIG = {
   scopes: ['User.Read', 'Files.Read.All'],
   // Corporate site → Shared Documents (document library drive)
   driveId: 'b!WUt9gYXLcEGjUaz7Pj82uvAFEmMPPrBAucLK8yt-6QF2oI6qHLrVQJqOQGIiEqH2',
-  dataPath: 'US Corporation (Red River Industrial Group Inc)/rrig-crm-viewer-data.json'
+  workbookPath: 'US Corporation (Red River Industrial Group Inc)/Red River Industrial Group - Business Management.xlsx',
+  dataPath: 'US Corporation (Red River Industrial Group Inc)/rrig-crm-viewer-data.json'   // fallback snapshot
 };
 const GRAPH = 'https://graph.microsoft.com/v1.0';
 
@@ -245,25 +247,200 @@ async function graph(path){
 const encPath = p => p.split('/').map(encodeURIComponent).join('/');
 
 // ─── DATA ───────────────────────────────────────────────────────────────────
+// Primary source: the Excel workbook itself, read live through Graph and parsed in the browser.
+// Fallback: the JSON snapshot, if the workbook can't be read or parsed.
 let DB = null;          // held in memory only — never written to browser storage
 let currentPage = 'dashboard';
+const ROOT = 'US Corporation (Red River Industrial Group Inc)';
+const SHEETJS = 'https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js';
+
+function loadScript(src){
+  return new Promise((ok, fail)=>{ if(window.XLSX) return ok();
+    const s=document.createElement('script'); s.src=src; s.onload=()=>ok(); s.onerror=()=>fail(new Error('Could not load the Excel reader')); document.head.appendChild(s); });
+}
+async function listChildren(path){
+  try{
+    const res = await graph('/drives/'+CONFIG.driveId+'/root:/'+encPath(path)+':/children?$select=id,name,webUrl,folder,file&$top=999');
+    return (await res.json()).value || [];
+  }catch(e){ if(e.status===404) return []; throw e; }
+}
+
+// ── cell value helpers ──
+const sv = v => (v==null ? '' : String(v)).trim();
+function nv(v){ if(v===''||v==null) return null; if(typeof v==='number') return v; const n=parseFloat(String(v).replace(/[$,%\s]/g,'')); return isNaN(n)?null:n; }
+function pv(v){ // percent: Excel stores 8.25% as 0.0825
+  if(v===''||v==null) return null;
+  if(typeof v==='number') return Math.abs(v)<=1 ? +(v*100).toFixed(6) : v;
+  return nv(v);
+}
+const MON = {jan:0,feb:1,mar:2,apr:3,may:4,jun:5,jul:6,aug:7,sep:8,oct:9,nov:10,dec:11};
+function dv(v){
+  if(v===''||v==null) return '';
+  if(typeof v==='number' && v>20000 && v<80000) return new Date(Math.round((v-25569)*864e5)).toISOString().slice(0,10);
+  const m = String(v).trim().match(/^(\d{1,2})-([A-Za-z]{3})-(\d{4})$/);
+  if(m && MON[m[2].toLowerCase()]!=null) return m[3]+'-'+String(MON[m[2].toLowerCase()]+1).padStart(2,'0')+'-'+m[1].padStart(2,'0');
+  return sv(v);
+}
+function sheetByName(wb, word){ const n = wb.SheetNames.find(s=>s.replace(/[^\w &]/g,' ').split(/\s+/).includes(word)); if(!n) throw new Error('Sheet "'+word+'" not found in workbook'); return wb.Sheets[n]; }
+// Rows below the header row whose first cell is `first`; rows with a blank first cell are skipped.
+function sheetRows(ws, first){
+  const a = XLSX.utils.sheet_to_json(ws, {header:1, raw:true, defval:''});
+  const hi = a.findIndex(r=>sv(r[0])===first);
+  if(hi<0) throw new Error('Header "'+first+'" not found');
+  const hdr = a[hi].map(sv); const out=[];
+  const base = XLSX.utils.decode_range(ws['!ref']||'A1').s.r;
+  a.slice(hi+1).forEach((r,k)=>{
+    if(!sv(r[0])) return;
+    const o = {_links:{}};
+    hdr.forEach((h,c)=>{ if(!h) return; o[h]=r[c];
+      const cell = ws[XLSX.utils.encode_cell({r: base+hi+1+k, c})]; if(cell && cell.l && cell.l.Target) o._links[h]=cell.l.Target; });
+    out.push(o);
+  });
+  return out;
+}
+
+const norm = s => sv(s).toLowerCase().replace(/\s+/g,'');
+const ref = (it, type) => it ? {type: type || (it.folder?'folder':'file'), name: it.name, itemId: it.id, webUrl: it.webUrl} : null;
+function fileRef(cell, link, folder, allFiles){
+  const t = sv(cell); if(!t) return null;
+  // Cells look like "📄 QUO-2026-005.pdf" or "📂 Open Quotes". Ignore any leading symbol; text without a
+  // file extension means "open the folder".
+  const name = t.replace(/^[^A-Za-z0-9(]+/, '').trim();
+  if(!/\.[A-Za-z0-9]{2,5}$/.test(name)) return folder ? ref(folder.item,'folder') : (link ? {type:'folder', name, webUrl:link} : null);
+  const hit = (folder && folder.files.find(f=>norm(f.name)===norm(name))) || allFiles.find(f=>norm(f.name)===norm(name));
+  if(hit) return ref(hit,'file');
+  return link ? {type:'file', name, webUrl: link} : {type:'missing', name};
+}
+
+async function loadFromWorkbook(){
+  await loadScript(SHEETJS);
+  const wbRes = await graph('/drives/'+CONFIG.driveId+'/root:/'+encPath(CONFIG.workbookPath)+':/content');
+  const wb = XLSX.read(new Uint8Array(await wbRes.arrayBuffer()), {type:'array', cellDates:false});
+
+  // SharePoint folders + files used for links (listed in parallel)
+  const custDirs = (await listChildren(ROOT+'/Customers')).filter(i=>i.folder);
+  const vendRoot = await listChildren(ROOT+"/Vendors/PO's");
+  const vendDirs = vendRoot.filter(i=>i.folder);
+  const pick = (kids, re) => kids.find(k=>k.folder && re.test(k.name));
+  const custInfo = await Promise.all(custDirs.map(async d=>{
+    const kids = await listChildren(ROOT+'/Customers/'+d.name);
+    const sub = {quotes: pick(kids,/^quot/i), pos: pick(kids,/purchase\s*orders?|^po'?s$/i), invoices: pick(kids,/^invoices?$/i)};
+    const out = {dir:d};
+    await Promise.all(Object.entries(sub).map(async ([k,it])=>{
+      out[k] = it ? {item:it, files: (await listChildren(ROOT+'/Customers/'+d.name+'/'+it.name)).filter(f=>f.file)} : null; }));
+    return out;
+  }));
+  const vendInfo = await Promise.all(vendDirs.map(async d=>({dir:d, folder:{item:d, files:(await listChildren(ROOT+"/Vendors/PO's/"+d.name)).filter(f=>f.file)}})));
+  const vendRootFolder = {item:{name:"PO's", webUrl: (vendDirs[0]&&vendDirs[0].webUrl||'').replace(/\/[^/]+$/,''), id:null}, files: vendRoot.filter(f=>f.file)};
+  const allFiles = [...custInfo.flatMap(c=>['quotes','pos','invoices'].flatMap(k=>c[k]?c[k].files:[])), ...vendInfo.flatMap(v=>v.folder.files), ...vendRootFolder.files];
+  const custFolderFor = company => { const c=norm(company); return custInfo.find(x=>c.includes(norm(x.dir.name))) || custInfo.find(x=>norm(x.dir.name).includes(c.split(/[^a-z0-9]/)[0]||'~')); };
+  const vendFolderFor = vendor => { const v=norm(vendor); const m = vendInfo.find(x=>v.includes(norm(x.dir.name))); return m ? m.folder : vendRootFolder; };
+
+  const customers = sheetRows(sheetByName(wb,'Customers'), 'Cust ID').map(r=>{
+    const cf = custFolderFor(r['Company Name']) || {};
+    const fl = (k, linkCol) => {
+      if(cf[k]) return ref(cf[k].item,'folder');
+      const url = r._links[linkCol] || (sv(r[linkCol]).startsWith('https://') ? sv(r[linkCol]) : '');
+      return url ? {type:'folder', name:linkCol, webUrl:url} : null;
+    };
+    return { id:sv(r['Cust ID']), company:sv(r['Company Name']), type:sv(r['Type']), contact:sv(r['Primary Contact']), title:sv(r['Title']),
+      phone:sv(r['Phone']), email:sv(r['Email']), addr:sv(r['Address']), city:sv(r['City']), state:sv(r['State/Province']), country:sv(r['Country']),
+      currency:sv(r['Currency'])||'USD', taxRate:pv(r['Tax Rate (%)']), terms:sv(r['Payment Terms']), creditLimit:nv(r['Credit Limit ($)']),
+      leadSource:sv(r['Lead Source']), notes:sv(r['Notes']),
+      folders:{ quotes: fl('quotes','Quotes Folder (SharePoint)'), pos: fl('pos','Customer PO Folder (SharePoint)'), invoices: fl('invoices','Invoices Folder (SharePoint)') },
+      _cf: cf };
+  });
+  const custById = Object.fromEntries(customers.map(c=>[c.id,c]));
+  const custByName = Object.fromEntries(customers.map(c=>[c.company,c.id]));
+
+  const contacts=[], vmap={};
+  sheetRows(sheetByName(wb,'Directory'), 'C/V').forEach((r,i)=>{
+    const loc = [...new Set([sv(r['Location/Site']), sv(r['City']), sv(r['State/Prov'])].filter(Boolean))].join(', ');
+    if(sv(r['C/V'])==='Customer'){
+      contacts.push({id:'CON-'+String(i+1).padStart(3,'0'), custId:custByName[sv(r['Company Name'])]||'', company:sv(r['Company Name']), name:sv(r['Contact Name']),
+        title:sv(r['Title']), phone:sv(r['Phone']), email:sv(r['Email']), location:loc, notes:sv(r['Notes'])});
+    } else {
+      const n = sv(r['Company Name']);
+      const v = vmap[n] || (vmap[n] = {id:'VEN-'+String(Object.keys(vmap).length+1).padStart(3,'0'), company:n, category:sv(r['Type']), country:sv(r['Country']), contacts:[], notes:sv(r['Notes'])});
+      v.contacts.push({name:sv(r['Contact Name']), title:sv(r['Title']), phone:sv(r['Phone']), email:sv(r['Email']), location:loc, addr:sv(r['Address'])});
+    }
+  });
+  const vendors = Object.values(vmap).map(v=>{ const m = vendInfo.find(x=>norm(v.company).includes(norm(x.dir.name))); if(m) v.poFolder = ref(m.dir,'folder'); return v; });
+
+  const quotes = sheetRows(sheetByName(wb,'Quotes'), 'Quote #').map(r=>{
+    const cf = (custById[sv(r['Customer ID'])]||{})._cf || {};
+    return { id:sv(r['Quote #']), date:dv(r['Date']), validUntil:dv(r['Valid Until']), custId:sv(r['Customer ID']), currency:sv(r['Currency']),
+      project:sv(r['Project / Scope']), site:sv(r['Site Location']), category:sv(r['Category']), total:nv(r['Quote Total ($)']), status:sv(r['Status']),
+      leadSource:sv(r['Lead Source']), notes:sv(r['Notes']), file:fileRef(r['Quote File'], r._links['Quote File'], cf.quotes, allFiles) };
+  });
+  const jobs = sheetRows(sheetByName(wb,'Jobs'), 'Job #').map(r=>{
+    const cf = (custById[sv(r['Customer ID'])]||{})._cf || {};
+    return { id:sv(r['Job #']), quoteId:sv(r['Quote #']), custId:sv(r['Customer ID']), status:sv(r['Status']), currency:sv(r['Currency']),
+      desc:sv(r['Job Description']), site:sv(r['Site Location']), customerPO:sv(r['Customer PO #']), contractValue:nv(r['Contract Value ($)']),
+      approvedCOs:nv(r['Approved COs ($)']), revisedContract:nv(r['Revised Contract ($)']), startDate:dv(r['Start Date']), endDate:dv(r['End Date']),
+      schedule:sv(r['Schedule']), pm:sv(r['Project Manager']), actualCosts:nv(r['Actual Costs ($)']), grossProfit:nv(r['Gross Profit ($)']),
+      grossMargin:pv(r['Gross Margin (%)']), notes:sv(r['Notes']), invoiced:sv(r['Invoiced']), paid:sv(r['Paid']),
+      invoicedToDate:nv(r['Invoiced to Date ($)']), remainingToBill:nv(r['Remaining to Bill ($)']), outstandingAR:nv(r['Outstanding A/R ($)']),
+      poFile:fileRef(r['Customer PO File'], r._links['Customer PO File'], cf.pos, allFiles) };
+  });
+  const jobCust = Object.fromEntries(jobs.map(j=>[j.id,j.custId]));
+  const invoices = sheetRows(sheetByName(wb,'Invoices'), 'Invoice #').map(r=>{
+    const cid = jobCust[sv(r['Job #'])] || custByName[sv(r['Customer Name'])] || '';
+    const cf = (custById[cid]||{})._cf || {};
+    return { id:sv(r['Invoice #']), jobId:sv(r['Job #']), custId:cid, customerPO:sv(r['Customer PO #']), currency:sv(r['Currency']),
+      date:dv(r['Invoice Date']), dueDate:dv(r['Due Date']), amount:nv(r['Invoice Amount ($)']), taxRate:pv(r['Tax Rate']), tax:nv(r['Tax ($)']),
+      total:nv(r['Total Due ($)']), totalUSD:nv(r['Total Due (USD)']), datePaid:dv(r['Date Paid']), status:sv(r['Status']),
+      payMethod:sv(r['Payment Method']), notes:sv(r['Notes']), file:fileRef(r['Invoice File'], r._links['Invoice File'], cf.invoices, allFiles) };
+  });
+  const pos = sheetRows(sheetByName(wb,'POs'), 'PO #').map(r=>({
+    id:sv(r['PO #']), jobId:sv(r['Job #']), custId:jobCust[sv(r['Job #'])]||'', vendor:sv(r['Supplier Name']), vendorContact:sv(r['Supplier Contact']),
+    country:sv(r['Vendor Country']), currency:sv(r['Currency']), date:dv(r['PO Date']), reqDate:dv(r['Required Date']), category:sv(r['Category']),
+    amount:nv(r['PO Amount ($)']), taxRate:pv(r['Tax Rate']), tax:nv(r['Tax ($)']), fees:nv(r['CC/Other Fees ($)']), total:nv(r['Total PO ($)']),
+    totalUSD:nv(r['Total PO (USD)']), status:sv(r['Status']), dateReceived:dv(r['Date Received']), invoiceRef:sv(r['Invoice Ref']), notes:sv(r['Notes']),
+    file:fileRef(r['PO File'], r._links['PO File'], vendFolderFor(r['Supplier Name']), allFiles) }));
+
+  // CAD → USD rate from the Settings sheet (falls back to the app default)
+  let fx = null;
+  try{ XLSX.utils.sheet_to_json(sheetByName(wb,'Settings'), {header:1, raw:true, defval:''}).some(r=>{
+    const i = r.findIndex(c=>/CAD\s*→\s*USD/i.test(sv(c))); if(i<0) return false;
+    fx = r.slice(i+1).map(nv).find(x=>x!=null) ?? null; return true; }); }catch(_){}
+
+  customers.forEach(c=>delete c._cf);
+  return { source:'workbook', loadedAt:new Date().toISOString(), settings:{ fxCadToUsd: fx || 0.7043 },
+           customers, contacts, vendors, quotes, jobs, invoices, pos };
+}
+
+async function loadFromSnapshot(){
+  const res = await graph('/drives/'+CONFIG.driveId+'/root:/'+encPath(CONFIG.dataPath)+':/content');
+  const d = await res.json(); d.source = 'snapshot'; return d;
+}
 
 async function loadData(){
   document.getElementById('gate').classList.remove('hidden');
-  gateMsg('Loading data from SharePoint…');
+  gateMsg('Loading the workbook from SharePoint…');
   try{
-    const res = await graph('/drives/' + CONFIG.driveId + '/root:/' + encPath(CONFIG.dataPath) + ':/content');
-    DB = await res.json();
+    let note = '';
+    try{ DB = await loadFromWorkbook(); }
+    catch(e){
+      console.error('Workbook load failed, using snapshot', e);
+      if(e.status===401||e.status===403) throw e;
+      DB = await loadFromSnapshot();
+      note = 'Could not read the Excel workbook (' + (e.message||e) + ') — showing the saved snapshot.';
+    }
     ['customers','contacts','vendors','quotes','jobs','invoices','pos'].forEach(k=>{ if(!Array.isArray(DB[k])) DB[k]=[]; });
     document.getElementById('gate').classList.add('hidden');
     const name = (account.name || account.username || '').split(' ')[0];
     document.getElementById('user-btn').textContent = '🔓 ' + name + ' · Sign out';
     document.getElementById('user-btn').title = 'Signed in as ' + account.username + ' — click to sign out';
-    document.getElementById('sidebar-footer').innerHTML = 'Read-only · data from SharePoint<br>Data as of ' + esc(fmtDateTime(DB.generatedAt));
+    document.getElementById('sidebar-footer').innerHTML = DB.source==='workbook'
+      ? 'Read-only · live from the Excel workbook<br>Loaded ' + esc(fmtDateTime(DB.loadedAt))
+      : 'Read-only · <span style="color:#f5b041">saved snapshot</span><br>Data as of ' + esc(fmtDateTime(DB.generatedAt));
+    const banner = document.getElementById('src-banner');
+    banner.textContent = note; banner.style.display = note ? 'block' : 'none';
     nav(currentPage);
   }catch(e){
     console.error(e);
-    const why = e.status===404 ? 'The data file was not found in SharePoint.'
+    const why = e.status===404 ? 'The CRM data was not found in SharePoint.'
               : (e.status===401||e.status===403) ? 'Your account does not have access to the CRM data in SharePoint.'
               : 'Could not load the data (' + (e.message||e) + ').';
     gateMsg(why + (e.detail ? ' ' + e.detail : ''), true);
